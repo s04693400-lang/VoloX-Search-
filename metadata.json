@@ -1,0 +1,6 @@
+{
+  "name": "VoloX",
+  "description": "VoloX is an intelligent search engine and AI research assistant delivering live web-grounded answers and verified sources.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
