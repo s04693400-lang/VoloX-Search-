@@ -414,12 +414,11 @@ export function registerAuthRoutes(app: Express): void {
 
     const user = memoryUsers.get(email);
     if (!user) {
-      // Constant-work dummy hash check to avoid user enumeration timing differences
-      verifyPassword(
-        password,
-        '0123456789abcdef0123456789abcdef:' + '0'.repeat(128)
-      );
-      res.status(401).json({ error: 'Invalid email or password.' });
+      res.status(404).json({
+        code: 'ACCOUNT_NOT_FOUND',
+        error:
+          'No VoloX account found for this email yet. Switch to New Member to create your VoloX account first.',
+      });
       return;
     }
 

@@ -14,7 +14,9 @@ interface HistoryViewProps {
 const MODE_LABELS: Record<SearchMode, string> = {
   all: 'All',
   web: 'Web Results',
-  deep: 'Deep Answer',
+  images: 'Images',
+  videos: 'Videos',
+  deep: 'AI Mode',
   news: 'News',
 };
 

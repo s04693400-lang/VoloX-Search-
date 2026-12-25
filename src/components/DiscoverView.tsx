@@ -4,6 +4,7 @@ import type { LiveNewsStory, NewsTopic, SearchMode } from '../types/search';
 
 interface DiscoverViewProps {
   onRunQuery: (query: string, mode: SearchMode) => void;
+  onOpenLink?: (url: string, title?: string) => void;
 }
 
 const TOPICS: Array<{ id: NewsTopic; label: string }> = [
@@ -15,7 +16,7 @@ const TOPICS: Array<{ id: NewsTopic; label: string }> = [
   { id: 'business', label: 'Business' },
 ];
 
-export function DiscoverView({ onRunQuery }: DiscoverViewProps) {
+export function DiscoverView({ onRunQuery, onOpenLink }: DiscoverViewProps) {
   const [topic, setTopic] = useState<NewsTopic>('top');
   const [stories, setStories] = useState<LiveNewsStory[]>([]);
   const [loading, setLoading] = useState(true);
@@ -156,15 +157,14 @@ export function DiscoverView({ onRunQuery }: DiscoverViewProps) {
                   <span>VoloX News Summary</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
-                <a
-                  href={story.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+                <button
+                  type="button"
+                  onClick={() => onOpenLink?.(story.url, story.title)}
+                  className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
                 >
                   <span>Read article</span>
                   <ArrowUpRight className="w-3.5 h-3.5" />
-                </a>
+                </button>
               </div>
             </div>
           ))}

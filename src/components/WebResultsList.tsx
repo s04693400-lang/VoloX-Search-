@@ -5,6 +5,7 @@ interface WebResultsListProps {
   sources: GroundedSource[];
   isLoading: boolean;
   highlightedIndex?: number | null;
+  onOpenLink?: (url: string, title?: string) => void;
 }
 
 function formatDisplayPath(uri: string, domain: string): string {
@@ -22,6 +23,7 @@ export function WebResultsList({
   sources,
   isLoading,
   highlightedIndex = null,
+  onOpenLink,
 }: WebResultsListProps) {
   if (isLoading && sources.length === 0) {
     return (
@@ -73,15 +75,14 @@ export function WebResultsList({
               </span>
             </div>
 
-            <a
-              href={source.uri}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1.5 inline-flex items-baseline gap-1.5 text-lg font-medium text-[#1A0DAB] dark:text-[#8AB4F8] hover:underline leading-snug group"
+            <button
+              type="button"
+              onClick={() => onOpenLink?.(source.uri, source.title)}
+              className="mt-1.5 text-left inline-flex items-baseline gap-1.5 text-lg font-medium text-[#1A0DAB] dark:text-[#8AB4F8] hover:underline leading-snug group cursor-pointer"
             >
               <span>{source.title}</span>
               <ArrowUpRight className="w-3.5 h-3.5 shrink-0 opacity-60 group-hover:opacity-100" />
-            </a>
+            </button>
 
             {source.snippets.length > 0 && (
               <p className="mt-1 text-sm leading-relaxed text-slate-600 dark:text-slate-300 line-clamp-3">

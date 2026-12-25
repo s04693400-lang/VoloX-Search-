@@ -1,15 +1,25 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import {
+  buildLiveSourcesSynthesis,
   fetchLiveFeed,
   fetchLiveNews,
+  fetchPagePreview,
   retrieveLiveWebContext,
 } from './server/liveData.ts';
+import {
+  buildPeopleAlsoAsk,
+  fetchImageResults,
+  fetchSearchSuggestions,
+  fetchVideoResults,
+  resolveInstantWidget,
+} from './server/googleFeatures.ts';
 import { registerAuthRoutes } from './server/auth.ts';
-import type { GroundedSource, NewsTopic } from './src/types/search.ts';
+import type { GroundedSource, NewsTopic, SearchMode } from './src/types/search.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +27,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 
 const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: process.env.GEMINI_API_KEY || 'unconfigured',
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
@@ -25,7 +35,17 @@ const ai = new GoogleGenAI({
   },
 });
 
-type SearchMode = 'all' | 'web' | 'deep' | 'news';
+let googleSearchCooldownUntil = 0;
+
+const VOLOX_IDENTITY_FALLBACK = [
+  `I am **VoloX** — an intelligent AI search engine and answer engine built to search the live web, synthesize clear answers, and present verified sources.`,
+  ``,
+  `You can use **VoloX** to run unlimited searches across:`,
+  `- **All & AI Mode**: Synthesized answers backed by real-time web sources and inline citations`,
+  `- **Web Results**: Ranked web links, live pages, technical docs, and direct URL inspection`,
+  `- **News & Live Feed**: Up-to-date headlines, sports scores, and topic discovery`,
+  `- **Voice & Visual Search**: Spoken queries and image understanding`,
+].join('\n');
 
 interface HistoryItem {
   role: 'user' | 'model';
@@ -90,6 +110,14 @@ function buildSystemInstruction(mode: SearchMode): string {
   if (mode === 'web') {
     baseIdentity.push(
       `Search Mode: Web Results. Give a crisp, concise 2-4 sentence overview of the web findings with inline [1], [2] citations so the user can scan the answer quickly alongside the full ranked web links.`
+    );
+  } else if (mode === 'images') {
+    baseIdentity.push(
+      `Search Mode: Images. Give a brief 2-sentence visual overview summarizing what the topic looks like and key visual details.`
+    );
+  } else if (mode === 'videos') {
+    baseIdentity.push(
+      `Search Mode: Videos. Give a brief 2-sentence overview highlighting key video topics and tutorials related to the query.`
     );
   } else if (mode === 'deep') {
     baseIdentity.push(
@@ -174,6 +202,7 @@ function buildErrorMessage(error: unknown): { status: number; message: string } 
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
 
@@ -215,6 +244,55 @@ async function startServer() {
     }
   });
 
+  app.get('/api/suggest', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q) {
+      res.json({ suggestions: [] });
+      return;
+    }
+    try {
+      const suggestions = await fetchSearchSuggestions(q);
+      res.json({ suggestions });
+    } catch {
+      res.json({ suggestions: [] });
+    }
+  });
+
+  app.get('/api/trending', async (_req, res) => {
+    try {
+      const stories = await fetchLiveNews('top', 8);
+      const trending = stories.map((s) => s.title).slice(0, 6);
+      res.json({ trending });
+    } catch {
+      res.json({ trending: [] });
+    }
+  });
+
+  app.post('/api/page-preview', async (req, res) => {
+    const rawUrl =
+      typeof (req.body as { url?: unknown })?.url === 'string'
+        ? (req.body as { url: string }).url.trim()
+        : '';
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ error: 'Please provide a valid URL.' });
+      return;
+    }
+    try {
+      const preview = await fetchPagePreview(rawUrl);
+      if (!preview) {
+        res.status(400).json({
+          error: 'This link cannot be opened in VoloX Reader.',
+        });
+        return;
+      }
+      res.json(preview);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to load webpage preview.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.post('/api/search', async (req, res) => {
     const body = req.body as SearchRequestBody;
     const rawQuery = typeof body?.query === 'string' ? body.query.trim() : '';
@@ -230,7 +308,11 @@ async function startServer() {
       rawQuery ||
       (image ? 'Identify what is in this image and provide helpful context.' : '');
     const mode: SearchMode =
-      body?.mode === 'web' || body?.mode === 'deep' || body?.mode === 'news'
+      body?.mode === 'web' ||
+      body?.mode === 'deep' ||
+      body?.mode === 'news' ||
+      body?.mode === 'images' ||
+      body?.mode === 'videos'
         ? body.mode
         : 'all';
     const history = Array.isArray(body?.history) ? body.history : [];
@@ -240,10 +322,10 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && image) {
       res.status(500).json({
         error:
-          'Search service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+          'Visual search requires GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -295,30 +377,89 @@ async function startServer() {
           query
         ) || /^(tell me about yourself|introduce yourself)\??$/i.test(query);
 
-      const runStream = async (
+      // Start Instant Widget lookup in parallel for text searches
+      const widgetPromise =
+        !image && !isIdentityQuery && (mode === 'all' || mode === 'web' || mode === 'deep')
+          ? resolveInstantWidget(query).catch(() => null)
+          : Promise.resolve(null);
+
+      // Dedicated Images or Videos vertical search modes
+      if (mode === 'images' && !image) {
+        const images = await fetchImageResults(query, 24);
+        sendEvent({ type: 'media', images });
+        const summary =
+          images.length > 0
+            ? `Showing ${images.length} visual results for **${query}** from open web image archives. Click any image to inspect full resolution or ask VoloX about it.`
+            : `No open web images matched **${query}**. Try broader keywords or switch to All / Web Results.`;
+        sendEvent({ type: 'chunk', text: summary });
+        sendEvent({
+          type: 'grounding',
+          sources: [],
+          searchQueries: [query, `${query} photos`],
+          peopleAlsoAsk: buildPeopleAlsoAsk(query, []),
+        });
+        sendEvent({ type: 'done' });
+        res.end();
+        return;
+      }
+
+      if (mode === 'videos' && !image) {
+        const videos = await fetchVideoResults(query, 12);
+        sendEvent({ type: 'media', videos });
+        const summary =
+          videos.length > 0
+            ? `Found ${videos.length} video results for **${query}**. Tap any video card to play it right inside VoloX.`
+            : `No video results matched **${query}**. Try broader keywords or switch to All / Web Results.`;
+        sendEvent({ type: 'chunk', text: summary });
+        sendEvent({
+          type: 'grounding',
+          sources: [],
+          searchQueries: [query, `${query} video`],
+          peopleAlsoAsk: buildPeopleAlsoAsk(query, []),
+        });
+        sendEvent({ type: 'done' });
+        res.end();
+        return;
+      }
+
+      const instantWidget = await widgetPromise;
+      if (instantWidget) {
+        sendEvent({ type: 'widget', widget: instantWidget });
+      }
+
+      const invokeModelStream = async (
+        modelName: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite',
         useSearchGrounding: boolean,
-        customContents: Content[] = contents
+        customContents: Content[]
       ) => {
-        const delays = [400, 900];
+        const delays = useSearchGrounding ? [350] : [350, 750];
         let lastErr: unknown;
         for (let attempt = 0; attempt <= delays.length; attempt++) {
           try {
             return await ai.models.generateContentStream({
-              model: 'gemini-4-hydrogen',
+              model: modelName,
               contents: customContents,
               config: {
                 systemInstruction: buildSystemInstruction(mode),
                 ...(useSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
-                thinkingConfig: {
-                  thinkingLevel:
-                    mode === 'deep' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
-                },
+                ...(modelName === 'gemini-4-hydrogen'
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel:
+                          mode === 'deep'
+                            ? ThinkingLevel.HIGH
+                            : ThinkingLevel.LOW,
+                      },
+                    }
+                  : {}),
               },
             });
           } catch (err) {
             lastErr = err;
             const info = buildErrorMessage(err);
-            if (info.status === 503 && attempt < delays.length) {
+            const retryable =
+              info.status === 503 || (!useSearchGrounding && info.status === 429);
+            if (retryable && attempt < delays.length) {
               await new Promise((r) => setTimeout(r, delays[attempt]));
               continue;
             }
@@ -328,7 +469,37 @@ async function startServer() {
         throw lastErr;
       };
 
-      const runLiveWebFallback = async () => {
+      const runStream = async (
+        useSearchGrounding: boolean,
+        customContents: Content[] = contents
+      ) => {
+        try {
+          return await invokeModelStream(
+            'gemini-4-hydrogen',
+            useSearchGrounding,
+            customContents
+          );
+        } catch (primaryErr) {
+          const info = buildErrorMessage(primaryErr);
+          if (
+            !useSearchGrounding &&
+            (info.status === 429 || info.status === 503)
+          ) {
+            return await invokeModelStream(
+              'gemini-3.5-flash-lite',
+              false,
+              customContents
+            );
+          }
+          throw primaryErr;
+        }
+      };
+
+      const runLiveWebFallback = async (): Promise<{
+        fallbackStream: Awaited<ReturnType<typeof runStream>> | null;
+        directMarkdown?: string;
+        retrieved: Awaited<ReturnType<typeof retrieveLiveWebContext>>;
+      }> => {
         const retrieved = image
           ? { sources: [] as GroundedSource[], searchQueries: [], contextPrompt: '' }
           : await retrieveLiveWebContext(query, mode);
@@ -358,8 +529,36 @@ async function startServer() {
           };
         }
 
-        const fallbackStream = await runStream(false, fallbackContents);
-        return { fallbackStream, retrieved };
+        if (!process.env.GEMINI_API_KEY && !image) {
+          return {
+            fallbackStream: null,
+            directMarkdown: buildLiveSourcesSynthesis(
+              query,
+              mode,
+              retrieved.sources
+            ),
+            retrieved,
+          };
+        }
+
+        try {
+          const fallbackStream = await runStream(false, fallbackContents);
+          return { fallbackStream, retrieved };
+        } catch (err) {
+          const info = buildErrorMessage(err);
+          if (!image && (info.status === 429 || info.status === 503 || info.status === 403)) {
+            return {
+              fallbackStream: null,
+              directMarkdown: buildLiveSourcesSynthesis(
+                query,
+                mode,
+                retrieved.sources
+              ),
+              retrieved,
+            };
+          }
+          throw err;
+        }
       };
 
       const hasUrlOrDomain =
@@ -368,15 +567,33 @@ async function startServer() {
           query
         );
 
-      let stream;
+      let stream: Awaited<ReturnType<typeof runStream>> | null = null;
+      let directMarkdown: string | undefined;
       let fallbackSources: GroundedSource[] = [];
       let fallbackQueries: string[] = [];
 
       if (isIdentityQuery) {
-        stream = await runStream(false);
-      } else if (hasUrlOrDomain) {
+        if (!process.env.GEMINI_API_KEY) {
+          directMarkdown = VOLOX_IDENTITY_FALLBACK;
+        } else {
+          try {
+            stream = await runStream(false);
+          } catch (idErr) {
+            const info = buildErrorMessage(idErr);
+            if (info.status === 429 || info.status === 503 || info.status === 403) {
+              directMarkdown = VOLOX_IDENTITY_FALLBACK;
+            } else {
+              throw idErr;
+            }
+          }
+        }
+      } else if (
+        hasUrlOrDomain ||
+        (!image && Date.now() < googleSearchCooldownUntil)
+      ) {
         const fb = await runLiveWebFallback();
         stream = fb.fallbackStream;
+        directMarkdown = fb.directMarkdown;
         fallbackSources = fb.retrieved.sources;
         fallbackQueries = fb.retrieved.searchQueries;
       } else {
@@ -384,9 +601,13 @@ async function startServer() {
           stream = await runStream(true);
         } catch (groundingErr) {
           const errInfo = buildErrorMessage(groundingErr);
-          if (errInfo.status === 429) {
+          if (errInfo.status === 429 || errInfo.status === 503) {
+            if (errInfo.status === 429) {
+              googleSearchCooldownUntil = Date.now() + 60_000;
+            }
             const fb = await runLiveWebFallback();
             stream = fb.fallbackStream;
+            directMarkdown = fb.directMarkdown;
             fallbackSources = fb.retrieved.sources;
             fallbackQueries = fb.retrieved.searchQueries;
           } else {
@@ -400,52 +621,82 @@ async function startServer() {
       const collectedQueries = new Set<string>(fallbackQueries);
       let hasStreamedText = false;
 
-      try {
-        for await (const chunk of stream) {
-          if (chunk.text) {
-            hasStreamedText = true;
-            sendEvent({ type: 'chunk', text: chunk.text });
-          }
-
-          const grounding = chunk.candidates?.[0]?.groundingMetadata;
-          if (grounding) {
-            if (Array.isArray(grounding.groundingChunks)) {
-              for (let i = 0; i < grounding.groundingChunks.length; i++) {
-                const gChunk = grounding.groundingChunks[i] as RawGroundingChunk;
-                if (gChunk?.web?.uri) {
-                  collectedChunks[i] = gChunk;
-                }
-              }
-            }
-            if (Array.isArray(grounding.groundingSupports)) {
-              for (const sup of grounding.groundingSupports as RawGroundingSupport[]) {
-                if (sup?.segment?.text && Array.isArray(sup.groundingChunkIndices)) {
-                  collectedSupports.push(sup);
-                }
-              }
-            }
-            if (Array.isArray(grounding.webSearchQueries)) {
-              for (const q of grounding.webSearchQueries) {
-                if (typeof q === 'string' && q.trim()) {
-                  collectedQueries.add(q.trim());
-                }
-              }
-            }
-          }
-        }
-      } catch (iterErr) {
-        const errInfo = buildErrorMessage(iterErr);
-        if (!hasStreamedText && !isIdentityQuery && errInfo.status === 429) {
-          const fb = await runLiveWebFallback();
-          fallbackSources = fb.retrieved.sources;
-          fb.retrieved.searchQueries.forEach((q) => collectedQueries.add(q));
-          for await (const chunk of fb.fallbackStream) {
+      if (directMarkdown) {
+        hasStreamedText = true;
+        sendEvent({ type: 'chunk', text: directMarkdown });
+      } else if (stream) {
+        try {
+          for await (const chunk of stream) {
             if (chunk.text) {
+              hasStreamedText = true;
               sendEvent({ type: 'chunk', text: chunk.text });
             }
+
+            const grounding = chunk.candidates?.[0]?.groundingMetadata;
+            if (grounding) {
+              if (Array.isArray(grounding.groundingChunks)) {
+                for (let i = 0; i < grounding.groundingChunks.length; i++) {
+                  const gChunk = grounding.groundingChunks[i] as RawGroundingChunk;
+                  if (gChunk?.web?.uri) {
+                    collectedChunks[i] = gChunk;
+                  }
+                }
+              }
+              if (Array.isArray(grounding.groundingSupports)) {
+                for (const sup of grounding.groundingSupports as RawGroundingSupport[]) {
+                  if (sup?.segment?.text && Array.isArray(sup.groundingChunkIndices)) {
+                    collectedSupports.push(sup);
+                  }
+                }
+              }
+              if (Array.isArray(grounding.webSearchQueries)) {
+                for (const q of grounding.webSearchQueries) {
+                  if (typeof q === 'string' && q.trim()) {
+                    collectedQueries.add(q.trim());
+                  }
+                }
+              }
+            }
           }
-        } else {
-          throw iterErr;
+        } catch (iterErr) {
+          const errInfo = buildErrorMessage(iterErr);
+          if (!hasStreamedText && isIdentityQuery && (errInfo.status === 429 || errInfo.status === 503)) {
+            hasStreamedText = true;
+            sendEvent({ type: 'chunk', text: VOLOX_IDENTITY_FALLBACK });
+          } else if (!hasStreamedText && !image && (errInfo.status === 429 || errInfo.status === 503)) {
+            if (errInfo.status === 429) {
+              googleSearchCooldownUntil = Date.now() + 60_000;
+            }
+            const fb = await runLiveWebFallback();
+            fallbackSources = fb.retrieved.sources;
+            fb.retrieved.searchQueries.forEach((q) => collectedQueries.add(q));
+            if (fb.directMarkdown) {
+              hasStreamedText = true;
+              sendEvent({ type: 'chunk', text: fb.directMarkdown });
+            } else if (fb.fallbackStream) {
+              try {
+                for await (const chunk of fb.fallbackStream) {
+                  if (chunk.text) {
+                    hasStreamedText = true;
+                    sendEvent({ type: 'chunk', text: chunk.text });
+                  }
+                }
+              } catch {
+                if (!hasStreamedText) {
+                  sendEvent({
+                    type: 'chunk',
+                    text: buildLiveSourcesSynthesis(
+                      query,
+                      mode,
+                      fb.retrieved.sources
+                    ),
+                  });
+                }
+              }
+            }
+          } else {
+            throw iterErr;
+          }
         }
       }
 
@@ -494,6 +745,10 @@ async function startServer() {
         type: 'grounding',
         sources: finalSources,
         searchQueries: Array.from(collectedQueries),
+        peopleAlsoAsk:
+          !isIdentityQuery && !image
+            ? buildPeopleAlsoAsk(query, finalSources)
+            : [],
       });
       sendEvent({ type: 'done' });
       res.end();
@@ -507,7 +762,10 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -519,7 +777,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`VoloX server listening on http://localhost:${PORT}`);
   });
 }

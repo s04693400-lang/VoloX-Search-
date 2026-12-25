@@ -1,4 +1,4 @@
-export type SearchMode = 'all' | 'web' | 'deep' | 'news';
+export type SearchMode = 'all' | 'web' | 'images' | 'videos' | 'news' | 'deep';
 
 export type NewsTopic = 'top' | 'world' | 'tech' | 'science' | 'sports' | 'business';
 
@@ -10,12 +10,74 @@ export interface GroundedSource {
   snippets: string[];
 }
 
+export interface ImageSearchResult {
+  id: string;
+  title: string;
+  imageUrl: string;
+  thumbUrl: string;
+  sourceUrl: string;
+  domain: string;
+  width?: number;
+  height?: number;
+}
+
+export interface VideoSearchResult {
+  id: string;
+  title: string;
+  thumbnailUrl: string;
+  embedUrl: string;
+  sourceUrl: string;
+  channel: string;
+  durationSec?: number;
+}
+
+export type InstantWidgetData =
+  | {
+      type: 'calculator';
+      expression: string;
+      result: string;
+    }
+  | {
+      type: 'converter';
+      category: 'unit' | 'currency';
+      fromValue: number;
+      fromUnit: string;
+      toValue: number;
+      toUnit: string;
+      rateNote?: string;
+    }
+  | {
+      type: 'dictionary';
+      word: string;
+      phonetic?: string;
+      audioUrl?: string;
+      meanings: Array<{
+        partOfSpeech: string;
+        definitions: string[];
+        synonyms: string[];
+      }>;
+    }
+  | {
+      type: 'weather';
+      location: string;
+      tempC: number;
+      feelsLikeC: number;
+      humidity: number;
+      windKmh: number;
+      highC?: number;
+      lowC?: number;
+    };
+
 export interface ConversationTurn {
   id: string;
   query: string;
   mode: SearchMode;
   answer: string;
   sources: GroundedSource[];
+  images?: ImageSearchResult[];
+  videos?: VideoSearchResult[];
+  instantWidget?: InstantWidgetData | null;
+  peopleAlsoAsk?: string[];
   searchQueries: string[];
   groundingNote?: string;
   imagePreviewUrl?: string;
@@ -72,8 +134,10 @@ export interface LiveFeedResponse {
 export interface UserSession {
   id: string;
   mode: 'guest' | 'user';
+  provider?: 'google' | 'local' | 'guest';
   displayName: string;
   email?: string;
+  photoURL?: string;
   guestId?: string;
   createdAt: number;
 }

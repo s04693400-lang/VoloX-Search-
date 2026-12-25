@@ -71,9 +71,28 @@ async function fetchWithTimeout(url: string, timeoutMs = 4500): Promise<Response
   }
 }
 
-function parseRssItems(xml: string, limit: number): RssArticle[] {
+function isGoogleHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === 'google.com' ||
+      host.endsWith('.google.com') ||
+      /^google\.[a-z.]{2,}$/.test(host) ||
+      /^[a-z0-9-]+\.google\.[a-z.]{2,}$/.test(host) ||
+      host === 'goo.gl'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseRssItems(
+  xml: string,
+  limit: number,
+  fallbackSourceName?: string
+): RssArticle[] {
   const items: RssArticle[] = [];
-  const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+  const itemMatches = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [];
 
   for (const rawItem of itemMatches) {
     if (items.length >= limit) break;
@@ -87,14 +106,22 @@ function parseRssItems(xml: string, limit: number): RssArticle[] {
     const rawDesc = rawItem.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
 
     const fullTitle = decodeHtmlEntities(stripCdata(rawTitle));
-    const link = decodeHtmlEntities(stripCdata(rawLink));
+    let link = decodeHtmlEntities(stripCdata(rawLink));
     if (!fullTitle || !link) continue;
+
+    const sourceUrl = rawSourceTag?.[1] ? decodeHtmlEntities(rawSourceTag[1]) : '';
+    if (isGoogleHost(link)) {
+      if (sourceUrl && !isGoogleHost(sourceUrl)) {
+        link = sourceUrl;
+      } else {
+        continue;
+      }
+    }
 
     const sourceName = rawSourceTag?.[2]
       ? decodeHtmlEntities(stripCdata(rawSourceTag[2]))
-      : extractDomain(link);
-    const sourceUrl = rawSourceTag?.[1] || link;
-    const sourceDomain = extractDomain(sourceUrl);
+      : fallbackSourceName || extractDomain(link);
+    const sourceDomain = extractDomain(sourceUrl || link);
 
     const cleanTitle = fullTitle.endsWith(` - ${sourceName}`)
       ? fullTitle.slice(0, -(` - ${sourceName}`.length)).trim()
@@ -112,6 +139,11 @@ function parseRssItems(xml: string, limit: number): RssArticle[] {
       if (anchorTexts.length >= 3) break;
     }
 
+    const plainDesc = decodedDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (anchorTexts.length === 0 && plainDesc && plainDesc !== cleanTitle) {
+      anchorTexts.push(plainDesc.slice(0, 160));
+    }
+
     items.push({
       title: cleanTitle,
       url: link,
@@ -126,13 +158,32 @@ function parseRssItems(xml: string, limit: number): RssArticle[] {
   return items;
 }
 
-const TOPIC_URLS: Record<NewsTopic, string> = {
-  top: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en',
-  world: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en',
-  tech: 'https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en',
-  science: 'https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en',
-  sports: 'https://news.google.com/rss/headlines/section/topic/SPORTS?hl=en-US&gl=US&ceid=US:en',
-  business: 'https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en',
+const TOPIC_FEEDS: Record<NewsTopic, Array<{ url: string; source: string }>> = {
+  top: [
+    { url: 'https://feeds.bbci.co.uk/news/rss.xml', source: 'BBC News' },
+    { url: 'https://feeds.npr.org/1001/rss.xml', source: 'NPR' },
+    { url: 'https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml', source: 'NYTimes' },
+  ],
+  world: [
+    { url: 'https://feeds.bbci.co.uk/news/world/rss.xml', source: 'BBC World' },
+    { url: 'https://rss.nytimes.com/services/xml/rss/nyt/World.xml', source: 'NYTimes' },
+  ],
+  tech: [
+    { url: 'https://feeds.bbci.co.uk/news/technology/rss.xml', source: 'BBC Tech' },
+    { url: 'https://techcrunch.com/feed/', source: 'TechCrunch' },
+    { url: 'https://feeds.arstechnica.com/arstechnica/index', source: 'Ars Technica' },
+  ],
+  science: [
+    { url: 'https://feeds.bbci.co.uk/news/science_and_environment/rss.xml', source: 'BBC Science' },
+    { url: 'https://feeds.npr.org/1007/rss.xml', source: 'NPR Science' },
+  ],
+  sports: [
+    { url: 'https://feeds.bbci.co.uk/sport/rss.xml', source: 'BBC Sport' },
+  ],
+  business: [
+    { url: 'https://feeds.bbci.co.uk/news/business/rss.xml', source: 'BBC Business' },
+    { url: 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114', source: 'CNBC' },
+  ],
 };
 
 const newsCache = new Map<NewsTopic, { ts: number; data: LiveNewsStory[] }>();
@@ -145,15 +196,41 @@ export async function fetchLiveNews(topic: NewsTopic = 'top', limit = 12): Promi
     return cached.data.slice(0, limit);
   }
 
-  const url = TOPIC_URLS[topic] || TOPIC_URLS.top;
-  const res = await fetchWithTimeout(url, 6000);
-  if (!res.ok) {
-    throw new Error(`Unable to fetch ${topic} news (${res.status}).`);
-  }
-  const xml = await res.text();
-  const parsed = parseRssItems(xml, 20);
+  const feeds = TOPIC_FEEDS[topic] || TOPIC_FEEDS.top;
+  const feedResults = await Promise.all(
+    feeds.map(async (f) => {
+      try {
+        const res = await fetchWithTimeout(f.url, 5500);
+        if (!res.ok) return [] as RssArticle[];
+        const xml = await res.text();
+        return parseRssItems(xml, 10, f.source);
+      } catch {
+        return [] as RssArticle[];
+      }
+    })
+  );
 
-  const stories: LiveNewsStory[] = parsed.map((item, idx) => ({
+  // Interleave stories across publishers for balanced diversity
+  const merged: RssArticle[] = [];
+  const seenUrls = new Set<string>();
+  const maxPerFeed = Math.max(...feedResults.map((r) => r.length), 0);
+  for (let i = 0; i < maxPerFeed; i++) {
+    for (const arr of feedResults) {
+      const item = arr[i];
+      if (item && !seenUrls.has(item.url) && !isGoogleHost(item.url)) {
+        seenUrls.add(item.url);
+        merged.push(item);
+      }
+      if (merged.length >= 20) break;
+    }
+    if (merged.length >= 20) break;
+  }
+
+  if (merged.length === 0) {
+    throw new Error(`Unable to fetch ${topic} news right now.`);
+  }
+
+  const stories: LiveNewsStory[] = merged.map((item, idx) => ({
     id: `${topic}-${idx}-${Buffer.from(item.url).toString('base64').slice(0, 10)}`,
     title: item.title,
     source: item.source,
@@ -471,6 +548,12 @@ function isSafePublicUrl(rawUrl: string): URL | null {
       host === '0.0.0.0' ||
       host === '::1' ||
       host === '[::1]' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('[fc') ||
+      host.startsWith('[fd') ||
+      host.startsWith('[fe80:') ||
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
       host.startsWith('10.') ||
@@ -652,6 +735,30 @@ async function fetchLiveWebPage(targetUrl: string): Promise<FetchedWebPage | nul
   }
 }
 
+export async function fetchPagePreview(rawUrl: string): Promise<{
+  title: string;
+  uri: string;
+  domain: string;
+  description: string;
+  content: string;
+} | null> {
+  const safe = isSafePublicUrl(rawUrl);
+  if (!safe || isGoogleHost(safe.toString())) {
+    return null;
+  }
+  const page = await fetchLiveWebPage(safe.toString());
+  if (!page || isGoogleHost(page.uri)) {
+    return null;
+  }
+  return {
+    title: page.title,
+    uri: page.uri,
+    domain: extractDomain(page.uri),
+    description: page.snippet,
+    content: page.detailedContext,
+  };
+}
+
 export async function retrieveLiveWebContext(
   query: string,
   mode: SearchMode
@@ -681,7 +788,7 @@ export async function retrieveLiveWebContext(
     `https://news.google.com/rss/search?q=${encodedQuery}&hl=en-US&gl=US&ceid=US:en`,
     4500
   )
-    .then(async (res) => (res.ok ? parseRssItems(await res.text(), 6) : []))
+    .then(async (res) => (res.ok ? parseRssItems(await res.text(), 10) : []))
     .catch(() => [] as RssArticle[]);
 
   const wikiPromise =
@@ -795,7 +902,7 @@ export async function retrieveLiveWebContext(
   const fetchedPageDetails: string[] = [];
 
   const addSource = (title: string, uri: string, snippet: string) => {
-    if (!uri || !title || seenUris.has(uri)) return;
+    if (!uri || !title || seenUris.has(uri) || isGoogleHost(uri)) return;
     seenUris.add(uri);
     sources.push({
       index: sources.length + 1,
@@ -907,7 +1014,7 @@ export async function retrieveLiveWebContext(
     }
   }
 
-  const maxSources = mode === 'web' || mode === 'deep' ? 10 : 8;
+  const maxSources = mode === 'web' ? 16 : mode === 'deep' ? 14 : 10;
   const limitedSources = sources.slice(0, maxSources);
   const contextLines = limitedSources.map((src) => {
     const excerpt = src.snippets.length > 0 ? ` — ${src.snippets.join(' ')}` : '';
@@ -949,3 +1056,57 @@ export async function retrieveLiveWebContext(
     contextPrompt,
   };
 }
+
+export function buildLiveSourcesSynthesis(
+  query: string,
+  mode: SearchMode,
+  sources: GroundedSource[]
+): string {
+  if (sources.length === 0) {
+    return [
+      `## Live Web Search: ${query}`,
+      ``,
+      `No matching live web pages or news entries were returned for this exact query. Try broader keywords, a full domain name, or a specific topic to explore live results.`,
+    ].join('\n');
+  }
+
+  const heading =
+    mode === 'news'
+      ? `## Latest News for "${query}"`
+      : mode === 'deep'
+        ? `## Live Web Research: ${query}`
+        : `## Live Results for "${query}"`;
+
+  const lead = sources[0];
+  const leadExcerpt =
+    lead.snippets.length > 0
+      ? lead.snippets[0]
+      : `Live result retrieved from ${lead.domain}.`;
+
+  const lines: string[] = [
+    heading,
+    ``,
+    `${leadExcerpt} [${lead.index}]`,
+    ``,
+    `### Key Findings from Live Sources`,
+  ];
+
+  const highlightCount = mode === 'deep' ? 8 : 6;
+  for (const src of sources.slice(0, highlightCount)) {
+    const detail =
+      src.snippets.length > 0
+        ? src.snippets[0]
+        : `Retrieved live from ${src.domain}`;
+    lines.push(`- **${src.title}** (${src.domain}): ${detail} [${src.index}]`);
+  }
+
+  if (sources.length > highlightCount) {
+    lines.push(
+      ``,
+      `Showing top ${highlightCount} highlights alongside all ${sources.length} live web sources in the results panel.`
+    );
+  }
+
+  return lines.join('\n');
+}
+

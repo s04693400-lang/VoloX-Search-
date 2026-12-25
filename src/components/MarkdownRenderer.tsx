@@ -6,6 +6,7 @@ interface MarkdownRendererProps {
   content: string;
   sources?: GroundedSource[];
   onCiteClick?: (index: number) => void;
+  onOpenLink?: (url: string, title?: string) => void;
 }
 
 function isSafeUrl(url: string): boolean {
@@ -50,7 +51,12 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MarkdownRenderer({ content, sources = [], onCiteClick }: MarkdownRendererProps) {
+export function MarkdownRenderer({
+  content,
+  sources = [],
+  onCiteClick,
+  onOpenLink,
+}: MarkdownRendererProps) {
   const renderInline = (text: string, keyPrefix: string): React.ReactNode[] => {
     // Match markdown links, inline code, bold, italic, or citation markers like [1]
     const tokenRegex =
@@ -72,15 +78,14 @@ export function MarkdownRenderer({ content, sources = [], onCiteClick }: Markdow
         const href = match[3];
         if (isSafeUrl(href)) {
           nodes.push(
-            <a
+            <button
               key={key}
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-blue-600 dark:text-blue-400 underline decoration-blue-600/30 dark:decoration-blue-400/30 underline-offset-2 hover:decoration-blue-600 dark:hover:decoration-blue-400 transition-colors"
+              type="button"
+              onClick={() => onOpenLink?.(href, label)}
+              className="text-blue-600 dark:text-blue-400 underline decoration-blue-600/30 dark:decoration-blue-400/30 underline-offset-2 hover:decoration-blue-600 dark:hover:decoration-blue-400 transition-colors cursor-pointer text-left inline"
             >
               {label}
-            </a>
+            </button>
           );
         } else {
           nodes.push(label);

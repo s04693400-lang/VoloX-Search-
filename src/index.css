@@ -30,3 +30,69 @@
     scroll-behavior: auto !important;
   }
 }
+
+@keyframes volox-android-letter {
+  0% {
+    opacity: 0;
+    transform: translateY(34px) scale(0.42);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-7px) scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes volox-android-rotate {
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes volox-android-dash {
+  0% {
+    stroke-dasharray: 1, 150;
+    stroke-dashoffset: 0;
+    stroke: #4285F4;
+  }
+  25% {
+    stroke-dasharray: 90, 150;
+    stroke-dashoffset: -25;
+    stroke: #EA4335;
+  }
+  50% {
+    stroke-dasharray: 90, 150;
+    stroke-dashoffset: -65;
+    stroke: #FBBC05;
+  }
+  75% {
+    stroke-dasharray: 90, 150;
+    stroke-dashoffset: -100;
+    stroke: #34A853;
+  }
+  100% {
+    stroke-dasharray: 1, 150;
+    stroke-dashoffset: -124;
+    stroke: #4285F4;
+  }
+}
+
+.volox-splash-letter {
+  opacity: 0;
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: volox-android-letter 520ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.volox-android-spinner {
+  animation: volox-android-rotate 1.8s linear infinite;
+}
+
+.volox-android-spinner-circle {
+  stroke-linecap: round;
+  animation: volox-android-dash 1.8s ease-in-out infinite;
+}
+

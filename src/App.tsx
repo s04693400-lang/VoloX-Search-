@@ -4,6 +4,7 @@ import {
   Bell,
   Camera,
   Check,
+  ChevronDown,
   Clock,
   Copy,
   Globe,
@@ -23,29 +24,57 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  auth,
+  clearCloudSearchHistory,
+  deleteCloudSearchRecord,
+  ensureUserProfile,
+  loadCloudSearchHistory,
+  saveCloudSearchRecord,
+  signOutFirebaseUser,
+} from './lib/firebase';
 import { AboutView } from './components/AboutView';
 import { AuthModal } from './components/AuthModal';
 import { DiscoverView } from './components/DiscoverView';
 import { FeedStories } from './components/FeedStories';
 import { HistoryView } from './components/HistoryView';
+import { InstantAnswerCard } from './components/InstantAnswerCard';
+import {
+  LinkReaderModal,
+  isGoogleUrl,
+  type ActiveLinkPreview,
+} from './components/LinkReaderModal';
+import { LoadingSplash } from './components/LoadingSplash';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { MediaResultsGrid } from './components/MediaResultsGrid';
 import { NotificationsView } from './components/NotificationsView';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SearchBar } from './components/SearchBar';
+import {
+  SearchSuggestionsDropdown,
+  useSearchSuggestions,
+} from './components/SearchSuggestionsDropdown';
 import { SourceCard } from './components/SourceCard';
 import { SportsCardsStrip } from './components/SportsCardsStrip';
 import { VoloXMark } from './components/VoloXMark';
 import { VoloXWordmark } from './components/VoloXWordmark';
 import { WebResultsList } from './components/WebResultsList';
+import { WelcomeLoginPage } from './components/WelcomeLoginPage';
 import type {
   AuthResponse,
   ConversationTurn,
   GroundedSource,
+  ImageSearchResult,
+  InstantWidgetData,
   LiveFeedResponse,
   LiveNewsStory,
   LiveSportsCard,
   SearchHistoryEntry,
   SearchMode,
   UserSession,
+  VideoSearchResult,
 } from './types/search';
 
 type BottomTab = 'home' | 'search' | 'notifications' | 'activity';
@@ -76,10 +105,29 @@ interface SpeechRecognitionEventLike {
 
 const HISTORY_STORAGE_KEY = 'volox_search_history_v1';
 const THEME_STORAGE_KEY = 'volox_theme_v1';
+const ONBOARDING_DONE_KEY = 'volox_onboarding_done_v1';
+
+function hasCompletedOnboarding(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_DONE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markOnboardingDone(): void {
+  try {
+    localStorage.setItem(ONBOARDING_DONE_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const MODE_LABELS: Record<SearchMode, string> = {
   all: 'All',
   web: 'Web Results',
+  images: 'Images',
+  videos: 'Videos',
   deep: 'AI Mode',
   news: 'News',
 };
@@ -116,6 +164,44 @@ function getAvatarInitial(session: UserSession | null): string {
   if (session.mode === 'guest') return 'G';
   const trimmed = session.displayName.trim();
   return trimmed ? trimmed.charAt(0).toUpperCase() : 'V';
+}
+
+function UserAvatar({
+  session,
+  sizeClass = 'w-9 h-9 text-sm',
+}: {
+  session: UserSession | null;
+  sizeClass?: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [session?.photoURL]);
+
+  if (session?.photoURL && !imgFailed) {
+    return (
+      <span
+        className={`${sizeClass} rounded-full overflow-hidden bg-slate-200 dark:bg-slate-800 flex items-center justify-center shadow-xs shrink-0`}
+      >
+        <img
+          src={session.photoURL}
+          alt={session.displayName || 'VoloX user avatar'}
+          referrerPolicy="no-referrer"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`${sizeClass} rounded-full bg-gradient-to-tr from-[#4285F4] via-[#3B82F6] to-[#34A853] text-white font-display font-semibold flex items-center justify-center shadow-xs shrink-0`}
+    >
+      {getAvatarInitial(session)}
+    </span>
+  );
 }
 
 function createId(): string {
@@ -201,10 +287,14 @@ export default function App() {
 
   const [session, setSession] = useState<UserSession | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [showSplash, setShowSplash] = useState(true);
+  const [showWelcomeLogin, setShowWelcomeLogin] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register'>('login');
   const [authBusy, setAuthBusy] = useState(false);
   const [copiedGuestId, setCopiedGuestId] = useState(false);
+  const [activeLinkPreview, setActiveLinkPreview] =
+    useState<ActiveLinkPreview | null>(null);
 
   const [searchInput, setSearchInput] = useState('');
   const [followUpInput, setFollowUpInput] = useState('');
@@ -227,6 +317,12 @@ export default function App() {
   const [liveStories, setLiveStories] = useState<LiveNewsStory[]>([]);
   const [feedLoading, setFeedLoading] = useState(true);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [trendingQueries, setTrendingQueries] = useState<string[]>([]);
+  const [homeFocused, setHomeFocused] = useState(false);
+  const [homeSuggestionIdx, setHomeSuggestionIdx] = useState(-1);
+  const [paaState, setPaaState] = useState<
+    Record<string, { open: boolean; loading: boolean; text: string }>
+  >({});
 
   const abortRef = useRef<AbortController | null>(null);
   const resultsEndRef = useRef<HTMLDivElement | null>(null);
@@ -234,12 +330,31 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const activeHistoryKeyRef = useRef<string>(HISTORY_STORAGE_KEY);
+  const sessionRef = useRef<UserSession | null>(null);
+  const forceWelcomeAfterSplashRef = useRef(false);
+
+  const handleSplashComplete = () => {
+    setShowSplash(false);
+    if (forceWelcomeAfterSplashRef.current) {
+      forceWelcomeAfterSplashRef.current = false;
+      setShowWelcomeLogin(true);
+      return;
+    }
+    const current = sessionRef.current;
+    if (current?.mode !== 'user' && !hasCompletedOnboarding()) {
+      setShowWelcomeLogin(true);
+    }
+  };
 
   const applySession = (nextData: AuthResponse, resetConversation = false) => {
     const nextSession = nextData.session;
     const nextKey = getHistoryStorageKey(nextSession);
     activeHistoryKeyRef.current = nextKey;
+    sessionRef.current = nextSession;
     setSession(nextSession);
+    if (nextSession?.mode === 'user') {
+      markOnboardingDone();
+    }
     if (nextData.token) {
       setAuthToken(nextData.token);
     }
@@ -283,6 +398,11 @@ export default function App() {
   const handleSignOut = async () => {
     setAuthBusy(true);
     try {
+      if (sessionRef.current?.provider === 'google') {
+        await signOutFirebaseUser().catch((err) =>
+          console.error('Firebase sign out error:', err)
+        );
+      }
       const headers: Record<string, string> = {
         'X-Requested-With': 'VoloX',
       };
@@ -361,9 +481,61 @@ export default function App() {
     }
   };
 
+  const loadTrending = async () => {
+    try {
+      const res = await fetch('/api/trending');
+      if (!res.ok) return;
+      const data = (await res.json()) as { trending?: string[] };
+      if (Array.isArray(data?.trending)) {
+        setTrendingQueries(data.trending);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
   useEffect(() => {
     loadFeed();
-    loadSession();
+    loadTrending();
+
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (firebaseUser) {
+        const googleSession: UserSession = {
+          id: firebaseUser.uid,
+          mode: 'user',
+          provider: 'google',
+          displayName:
+            firebaseUser.displayName ||
+            firebaseUser.email?.split('@')[0] ||
+            'VoloX Member',
+          email: firebaseUser.email || undefined,
+          photoURL: firebaseUser.photoURL || undefined,
+          createdAt: Date.now(),
+        };
+        applySession({ session: googleSession }, false);
+        try {
+          await ensureUserProfile(firebaseUser);
+          const cloudEntries = await loadCloudSearchHistory(firebaseUser.uid);
+          if (cloudEntries.length > 0) {
+            setHistory((prevLocal) => {
+              const seen = new Set(cloudEntries.map((item) => item.query.toLowerCase()));
+              const extraLocal = prevLocal.filter(
+                (item) => !seen.has(item.query.toLowerCase())
+              );
+              return [...cloudEntries, ...extraLocal]
+                .sort((a, b) => b.timestamp - a.timestamp)
+                .slice(0, 500);
+            });
+          }
+        } catch (err) {
+          console.error('Firebase cloud sync error:', err);
+        }
+      } else {
+        await loadSession();
+      }
+    });
+
+    return () => unsubscribe();
   }, []);
 
   useEffect(() => {
@@ -379,7 +551,7 @@ export default function App() {
     try {
       localStorage.setItem(
         activeHistoryKeyRef.current,
-        JSON.stringify(history.slice(0, 50))
+        JSON.stringify(history.slice(0, 500))
       );
     } catch {
       // Ignore storage errors
@@ -389,6 +561,15 @@ export default function App() {
   const isStreaming = turns.some((t) => t.isStreaming);
   const activeTurn =
     turns.find((t) => t.id === activeTurnId) || turns[turns.length - 1] || null;
+  const recentQueries = history.map((h) => h.query);
+  const homeSuggestions = useSearchSuggestions(
+    searchInput,
+    recentQueries,
+    trendingQueries,
+    homeFocused &&
+      extraView === null &&
+      (activeTab === 'home' || (activeTab === 'search' && turns.length === 0))
+  );
 
   const saveHistoryEntry = (
     query: string,
@@ -402,22 +583,28 @@ export default function App() {
       .trim()
       .slice(0, 140);
 
+    const newEntry: SearchHistoryEntry = {
+      id: createId(),
+      query,
+      mode: queryMode,
+      timestamp: Date.now(),
+      sourceCount: sourcesCount,
+      preview,
+    };
+
     setHistory((prev) => {
       const filtered = prev.filter(
         (item) => item.query.toLowerCase() !== query.toLowerCase()
       );
-      return [
-        {
-          id: createId(),
-          query,
-          mode: queryMode,
-          timestamp: Date.now(),
-          sourceCount: sourcesCount,
-          preview,
-        },
-        ...filtered,
-      ].slice(0, 50);
+      return [newEntry, ...filtered].slice(0, 500);
     });
+
+    const activeUser = sessionRef.current;
+    if (activeUser?.provider === 'google' && activeUser.id) {
+      saveCloudSearchRecord(activeUser.id, newEntry).catch((err) => {
+        console.error('Failed to sync search record to Firestore:', err);
+      });
+    }
   };
 
   const executeSearch = async (
@@ -532,11 +719,15 @@ export default function App() {
             if (!jsonText) continue;
 
             const payload = JSON.parse(jsonText) as {
-              type: 'chunk' | 'grounding' | 'done' | 'error';
+              type: 'chunk' | 'grounding' | 'widget' | 'media' | 'done' | 'error';
               text?: string;
               sources?: GroundedSource[];
               searchQueries?: string[];
               groundingNote?: string;
+              peopleAlsoAsk?: string[];
+              widget?: InstantWidgetData | null;
+              images?: ImageSearchResult[];
+              videos?: VideoSearchResult[];
               message?: string;
             };
 
@@ -548,10 +739,38 @@ export default function App() {
                   t.id === turnId ? { ...t, answer: snapshot } : t
                 )
               );
+            } else if (payload.type === 'widget' && payload.widget) {
+              const widgetData = payload.widget;
+              setTurns((prev) =>
+                prev.map((t) =>
+                  t.id === turnId ? { ...t, instantWidget: widgetData } : t
+                )
+              );
+            } else if (payload.type === 'media') {
+              const nextImages = Array.isArray(payload.images)
+                ? payload.images
+                : undefined;
+              const nextVideos = Array.isArray(payload.videos)
+                ? payload.videos
+                : undefined;
+              setTurns((prev) =>
+                prev.map((t) =>
+                  t.id === turnId
+                    ? {
+                        ...t,
+                        ...(nextImages ? { images: nextImages } : {}),
+                        ...(nextVideos ? { videos: nextVideos } : {}),
+                      }
+                    : t
+                )
+              );
             } else if (payload.type === 'grounding') {
               collectedSources = payload.sources || [];
               const queries = payload.searchQueries || [];
               const groundingNote = payload.groundingNote;
+              const peopleAlsoAsk = Array.isArray(payload.peopleAlsoAsk)
+                ? payload.peopleAlsoAsk
+                : undefined;
               setTurns((prev) =>
                 prev.map((t) =>
                   t.id === turnId
@@ -560,6 +779,7 @@ export default function App() {
                         sources: collectedSources,
                         searchQueries: queries,
                         groundingNote,
+                        ...(peopleAlsoAsk ? { peopleAlsoAsk } : {}),
                       }
                     : t
                 )
@@ -610,7 +830,109 @@ export default function App() {
   const handleHomeFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const targetMode = aiModeEnabled ? 'deep' : mode;
+    if (
+      homeFocused &&
+      homeSuggestionIdx >= 0 &&
+      homeSuggestions[homeSuggestionIdx]
+    ) {
+      const picked = homeSuggestions[homeSuggestionIdx].text;
+      setHomeFocused(false);
+      setHomeSuggestionIdx(-1);
+      executeSearch(picked, targetMode);
+      return;
+    }
+    setHomeFocused(false);
+    setHomeSuggestionIdx(-1);
     executeSearch(searchInput, targetMode);
+  };
+
+  const handleHomeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!homeFocused || homeSuggestions.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHomeSuggestionIdx((prev) => (prev + 1) % homeSuggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHomeSuggestionIdx((prev) =>
+        prev <= 0 ? homeSuggestions.length - 1 : prev - 1
+      );
+    } else if (e.key === 'Escape') {
+      setHomeFocused(false);
+      setHomeSuggestionIdx(-1);
+    }
+  };
+
+  const handleTogglePeopleAlsoAsk = async (turnId: string, question: string) => {
+    const key = `${turnId}::${question}`;
+    const existing = paaState[key];
+    if (existing) {
+      setPaaState((prev) => ({
+        ...prev,
+        [key]: { ...existing, open: !existing.open },
+      }));
+      return;
+    }
+
+    setPaaState((prev) => ({
+      ...prev,
+      [key]: { open: true, loading: true, text: '' },
+    }));
+
+    try {
+      const response = await fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: question, mode: 'all', history: [] }),
+      });
+      if (!response.ok || !response.body) {
+        throw new Error('Could not load answer.');
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let answerText = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+        for (const rawEvent of events) {
+          for (const line of rawEvent.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const jsonText = line.slice(5).trim();
+            if (!jsonText) continue;
+            try {
+              const ev = JSON.parse(jsonText) as { type?: string; text?: string };
+              if (ev.type === 'chunk' && ev.text) {
+                answerText += ev.text;
+              }
+            } catch {
+              // Ignore partial line
+            }
+          }
+        }
+      }
+
+      setPaaState((prev) => ({
+        ...prev,
+        [key]: {
+          open: true,
+          loading: false,
+          text: answerText.trim() || 'Tap "Search full results" below to explore this question in VoloX.',
+        },
+      }));
+    } catch {
+      setPaaState((prev) => ({
+        ...prev,
+        [key]: {
+          open: true,
+          loading: false,
+          text: 'Unable to expand right now. Tap "Search full results" below.',
+        },
+      }));
+    }
   };
 
   const handleAiModeAction = () => {
@@ -758,8 +1080,43 @@ export default function App() {
     extraView === null &&
     (activeTab === 'home' || (activeTab === 'search' && turns.length === 0));
 
+  if (showSplash) {
+    return (
+      <>
+        <LoadingSplash onComplete={handleSplashComplete} />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  if (showWelcomeLogin) {
+    return (
+      <>
+        <WelcomeLoginPage
+          currentSession={session}
+          authToken={authToken}
+          theme={theme}
+          onToggleTheme={() =>
+            setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
+          }
+          onAuthSuccess={(data) => {
+            markOnboardingDone();
+            applySession(data, false);
+            setShowWelcomeLogin(false);
+          }}
+          onContinueAsGuest={() => {
+            markOnboardingDone();
+            setShowWelcomeLogin(false);
+          }}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-white dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100 pb-16">
+      <OfflineIndicator />
       {/* Hidden file input for Camera & Visual Search */}
       <input
         ref={fileInputRef}
@@ -820,9 +1177,7 @@ export default function App() {
                 aria-label="VoloX account and Guest ID"
                 className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full cursor-pointer"
               >
-                <span className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#4285F4] via-[#3B82F6] to-[#34A853] text-white font-display font-semibold text-xs flex items-center justify-center shadow-xs">
-                  {getAvatarInitial(session)}
-                </span>
+                <UserAvatar session={session} sizeClass="w-8 h-8 text-xs" />
               </button>
             </div>
           </div>
@@ -836,6 +1191,13 @@ export default function App() {
             onRunQuery={(query, selectedMode) =>
               executeSearch(query, selectedMode)
             }
+            onOpenLink={(url, title) => {
+              if (isGoogleUrl(url)) {
+                executeSearch(title || 'latest news', 'news');
+                return;
+              }
+              setActiveLinkPreview({ url, title });
+            }}
           />
         )}
 
@@ -855,6 +1217,13 @@ export default function App() {
             onRunQuery={(query, selectedMode) =>
               executeSearch(query, selectedMode)
             }
+            onOpenLink={(url, title) => {
+              if (isGoogleUrl(url)) {
+                executeSearch(title || 'latest news', 'news');
+                return;
+              }
+              setActiveLinkPreview({ url, title });
+            }}
           />
         )}
 
@@ -864,7 +1233,9 @@ export default function App() {
             entries={history}
             accountLabel={
               session?.mode === 'user'
-                ? session.displayName
+                ? session.provider === 'google'
+                  ? `${session.displayName} (Cloud Sync)`
+                  : session.displayName
                 : session?.guestId
                   ? `Guest ID ${session.guestId}`
                   : undefined
@@ -872,10 +1243,18 @@ export default function App() {
             onSelectQuery={(query, selectedMode) =>
               executeSearch(query, selectedMode)
             }
-            onDeleteEntry={(id) =>
-              setHistory((prev) => prev.filter((item) => item.id !== id))
-            }
-            onClearAll={() => setHistory([])}
+            onDeleteEntry={(id) => {
+              setHistory((prev) => prev.filter((item) => item.id !== id));
+              if (session?.provider === 'google' && session.id) {
+                deleteCloudSearchRecord(session.id, id).catch(console.error);
+              }
+            }}
+            onClearAll={() => {
+              setHistory([]);
+              if (session?.provider === 'google' && session.id) {
+                clearCloudSearchHistory(session.id).catch(console.error);
+              }
+            }}
             onGoSearch={() => {
               setActiveTab('home');
               setTimeout(() => homeInputRef.current?.focus(), 60);
@@ -924,9 +1303,7 @@ export default function App() {
                   aria-label="VoloX preferences and account"
                   className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full cursor-pointer"
                 >
-                  <span className="w-9 h-9 rounded-full bg-gradient-to-tr from-[#4285F4] via-[#3B82F6] to-[#34A853] text-white font-display font-semibold text-sm flex items-center justify-center shadow-xs">
-                    {getAvatarInitial(session)}
-                  </span>
+                  <UserAvatar session={session} sizeClass="w-9 h-9 text-sm" />
                 </button>
               </div>
             </div>
@@ -937,62 +1314,83 @@ export default function App() {
                 <VoloXWordmark size="lg" />
               </div>
 
-              {/* Rounded Search Capsule matching screenshot */}
-              <form
-                onSubmit={handleHomeFormSubmit}
-                className="mt-6 sm:mt-7 flex items-center gap-2 rounded-full bg-[#F1F3F4] dark:bg-[#171C26] border border-transparent focus-within:border-blue-500/40 focus-within:bg-white dark:focus-within:bg-[#131720] focus-within:shadow-sm px-5 sm:px-6 h-14 sm:h-15 transition-all"
-              >
-                <input
-                  ref={homeInputRef}
-                  type="text"
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder={aiModeEnabled ? 'Ask VoloX AI...' : 'Search'}
-                  autoFocus={activeTab === 'search'}
-                  aria-label="Search with VoloX"
-                  className="w-full bg-transparent text-lg sm:text-xl text-slate-900 dark:text-slate-100 placeholder:text-[#5F6368] dark:placeholder:text-slate-400 focus:outline-none"
-                />
+              {/* Rounded Search Capsule matching screenshot + live autocomplete */}
+              <div className="relative mt-6 sm:mt-7">
+                <form
+                  onSubmit={handleHomeFormSubmit}
+                  className="flex items-center gap-2 rounded-full bg-[#F1F3F4] dark:bg-[#171C26] border border-transparent focus-within:border-blue-500/40 focus-within:bg-white dark:focus-within:bg-[#131720] focus-within:shadow-sm px-5 sm:px-6 h-14 sm:h-15 transition-all"
+                >
+                  <input
+                    ref={homeInputRef}
+                    type="text"
+                    value={searchInput}
+                    onChange={(e) => {
+                      setSearchInput(e.target.value);
+                      setHomeSuggestionIdx(-1);
+                    }}
+                    onFocus={() => setHomeFocused(true)}
+                    onBlur={() => setTimeout(() => setHomeFocused(false), 140)}
+                    onKeyDown={handleHomeKeyDown}
+                    placeholder={aiModeEnabled ? 'Ask VoloX AI...' : 'Search'}
+                    autoFocus={activeTab === 'search'}
+                    aria-label="Search with VoloX"
+                    className="w-full bg-transparent text-lg sm:text-xl text-slate-900 dark:text-slate-100 placeholder:text-[#5F6368] dark:placeholder:text-slate-400 focus:outline-none"
+                  />
 
-                {searchInput.length > 0 && (
+                  {searchInput.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchInput('');
+                        setHomeSuggestionIdx(-1);
+                        homeInputRef.current?.focus();
+                      }}
+                      aria-label="Clear search"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => {
-                      setSearchInput('');
-                      homeInputRef.current?.focus();
-                    }}
-                    aria-label="Clear search"
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer shrink-0"
+                    onClick={handleVoiceSearch}
+                    aria-label={isListening ? 'Stop voice search' : 'Voice search'}
+                    className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors cursor-pointer shrink-0 ${
+                      isListening
+                        ? 'bg-red-100 text-red-600 dark:bg-red-950 dark:text-red-400'
+                        : 'text-[#1F1F1F] dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
                   >
-                    <X className="w-4 h-4" />
+                    {isListening ? (
+                      <MicOff className="w-5 h-5" />
+                    ) : (
+                      <Mic className="w-5 h-5" />
+                    )}
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  onClick={handleVoiceSearch}
-                  aria-label={isListening ? 'Stop voice search' : 'Voice search'}
-                  className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors cursor-pointer shrink-0 ${
-                    isListening
-                      ? 'bg-red-100 text-red-600 dark:bg-red-950 dark:text-red-400'
-                      : 'text-[#1F1F1F] dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {isListening ? (
-                    <MicOff className="w-5 h-5" />
-                  ) : (
-                    <Mic className="w-5 h-5" />
-                  )}
-                </button>
+                  <button
+                    type="button"
+                    onClick={handleTriggerImagePicker}
+                    aria-label="Visual search with image"
+                    className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-full text-[#1F1F1F] dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Camera className="w-5 h-5" />
+                  </button>
+                </form>
 
-                <button
-                  type="button"
-                  onClick={handleTriggerImagePicker}
-                  aria-label="Visual search with image"
-                  className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-full text-[#1F1F1F] dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-                >
-                  <Camera className="w-5 h-5" />
-                </button>
-              </form>
+                <SearchSuggestionsDropdown
+                  items={homeSuggestions}
+                  isOpen={homeFocused}
+                  selectedIndex={homeSuggestionIdx}
+                  onSelect={(text) => {
+                    setHomeFocused(false);
+                    setHomeSuggestionIdx(-1);
+                    setSearchInput(text);
+                    executeSearch(text, aiModeEnabled ? 'deep' : mode);
+                  }}
+                />
+              </div>
 
               {/* Inline feedback for voice or attached image */}
               {(voiceMessage || pendingImage) && (
@@ -1063,6 +1461,78 @@ export default function App() {
                 </button>
               </div>
 
+              {/* Clean quick-launch shortcuts for Google-style verticals & instant tools */}
+              {!aiModeEnabled && (
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const q = searchInput.trim();
+                      if (q) {
+                        executeSearch(q, 'images');
+                      } else {
+                        setMode('images');
+                        homeInputRef.current?.focus();
+                      }
+                    }}
+                    className={`py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer ${
+                      mode === 'images'
+                        ? 'font-semibold text-blue-600 dark:text-blue-400'
+                        : ''
+                    }`}
+                  >
+                    Images
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const q = searchInput.trim();
+                      if (q) {
+                        executeSearch(q, 'videos');
+                      } else {
+                        setMode('videos');
+                        homeInputRef.current?.focus();
+                      }
+                    }}
+                    className={`py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer ${
+                      mode === 'videos'
+                        ? 'font-semibold text-blue-600 dark:text-blue-400'
+                        : ''
+                    }`}
+                  >
+                    Videos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeSearch('weather in Tokyo', 'all')}
+                    className="py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                  >
+                    Weather
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeSearch('245 * 18', 'all')}
+                    className="py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                  >
+                    Calculator
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeSearch('100 usd to inr', 'all')}
+                    className="py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                  >
+                    Currency
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeSearch('define serendipity', 'all')}
+                    className="py-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                  >
+                    Dictionary
+                  </button>
+                </div>
+              )}
+
               {aiModeEnabled && (
                 <div className="mt-4 pt-3.5 border-t border-slate-100 dark:border-slate-800/80">
                   <div className="text-xs font-medium text-blue-700 dark:text-blue-400 mb-2 text-center">
@@ -1121,6 +1591,13 @@ export default function App() {
                 onRunQuery={(query, selectedMode) =>
                   executeSearch(query, selectedMode)
                 }
+                onOpenLink={(url, title) => {
+                  if (isGoogleUrl(url)) {
+                    executeSearch(title || 'latest news', 'news');
+                    return;
+                  }
+                  setActiveLinkPreview({ url, title });
+                }}
               />
             </div>
           </div>
@@ -1143,6 +1620,8 @@ export default function App() {
                       executeSearch(activeTurn.query, nextMode);
                     }
                   }}
+                  recentQueries={recentQueries}
+                  trendingQueries={trendingQueries}
                   isLoading={isStreaming}
                   compact
                 />
@@ -1217,12 +1696,26 @@ export default function App() {
                                 highlighted={
                                   isActive && highlightedSource === src.index
                                 }
+                                onOpenLink={(url, title) => {
+                                  if (isGoogleUrl(url)) {
+                                    executeSearch(title || turn.query, 'all');
+                                    return;
+                                  }
+                                  setActiveLinkPreview({ url, title });
+                                }}
                               />
                             ))}
                         </div>
                       )}
 
                       <div className="mt-5">
+                        {turn.instantWidget && !turn.error && (
+                          <InstantAnswerCard
+                            widget={turn.instantWidget}
+                            onRunQuery={(q, m) => executeSearch(q, m)}
+                          />
+                        )}
+
                         {turn.error ? (
                           <div className="p-4 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30">
                             <p className="text-sm font-medium text-red-800 dark:text-red-300">
@@ -1239,6 +1732,42 @@ export default function App() {
                               <span>Retry Search</span>
                             </button>
                           </div>
+                        ) : turn.mode === 'images' || turn.mode === 'videos' ? (
+                          <>
+                            {turn.answer && (
+                              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#131720] px-4 py-3 text-sm">
+                                <MarkdownRenderer
+                                  content={turn.answer}
+                                  sources={turn.sources}
+                                  onCiteClick={(citeIdx) => {
+                                    setActiveTurnId(turn.id);
+                                    handleCiteClick(citeIdx);
+                                  }}
+                                  onOpenLink={(url, title) => {
+                                    if (isGoogleUrl(url)) {
+                                      executeSearch(title || turn.query, 'all');
+                                      return;
+                                    }
+                                    setActiveLinkPreview({ url, title });
+                                  }}
+                                />
+                              </div>
+                            )}
+                            <MediaResultsGrid
+                              mode={turn.mode}
+                              images={turn.images}
+                              videos={turn.videos}
+                              isLoading={turn.isStreaming}
+                              onOpenLink={(url, title) => {
+                                if (isGoogleUrl(url)) {
+                                  executeSearch(title || turn.query, 'all');
+                                  return;
+                                }
+                                setActiveLinkPreview({ url, title });
+                              }}
+                              onAskVoloX={(q, m) => executeSearch(q, m)}
+                            />
+                          </>
                         ) : turn.mode === 'web' ? (
                           <>
                             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#131720] p-4 sm:p-5">
@@ -1258,6 +1787,13 @@ export default function App() {
                                     setActiveTurnId(turn.id);
                                     handleCiteClick(citeIdx);
                                   }}
+                                  onOpenLink={(url, title) => {
+                                    if (isGoogleUrl(url)) {
+                                      executeSearch(title || turn.query, 'all');
+                                      return;
+                                    }
+                                    setActiveLinkPreview({ url, title });
+                                  }}
                                 />
                               )}
                             </div>
@@ -1268,6 +1804,13 @@ export default function App() {
                               highlightedIndex={
                                 isActive ? highlightedSource : null
                               }
+                              onOpenLink={(url, title) => {
+                                if (isGoogleUrl(url)) {
+                                  executeSearch(title || turn.query, 'all');
+                                  return;
+                                }
+                                setActiveLinkPreview({ url, title });
+                              }}
                             />
                           </>
                         ) : turn.isStreaming && !turn.answer ? (
@@ -1287,6 +1830,13 @@ export default function App() {
                             onCiteClick={(citeIdx) => {
                               setActiveTurnId(turn.id);
                               handleCiteClick(citeIdx);
+                            }}
+                            onOpenLink={(url, title) => {
+                              if (isGoogleUrl(url)) {
+                                executeSearch(title || turn.query, 'all');
+                                return;
+                              }
+                              setActiveLinkPreview({ url, title });
                             }}
                           />
                         )}
@@ -1322,6 +1872,88 @@ export default function App() {
                           </button>
                         </div>
                       )}
+
+                      {!turn.isStreaming &&
+                        !turn.error &&
+                        turn.peopleAlsoAsk &&
+                        turn.peopleAlsoAsk.length > 0 && (
+                          <section
+                            aria-label="People also ask"
+                            className="mt-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131720] overflow-hidden"
+                          >
+                            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                              People also ask
+                            </div>
+                            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                              {turn.peopleAlsoAsk.map((question) => {
+                                const paaKey = `${turn.id}::${question}`;
+                                const entry = paaState[paaKey];
+                                const isOpen = Boolean(entry?.open);
+                                return (
+                                  <div key={question}>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleTogglePeopleAlsoAsk(
+                                          turn.id,
+                                          question
+                                        )
+                                      }
+                                      aria-expanded={isOpen}
+                                      className="w-full px-4 py-3 text-left text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/50 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                                    >
+                                      <span>{question}</span>
+                                      <ChevronDown
+                                        className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 ${
+                                          isOpen ? 'rotate-180' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                    {isOpen && (
+                                      <div className="px-4 pb-4 pt-1 text-sm text-slate-700 dark:text-slate-300 bg-slate-50/60 dark:bg-[#0B0E14]/60">
+                                        {entry?.loading ? (
+                                          <div className="space-y-2 py-1 animate-pulse">
+                                            <div className="h-3 bg-slate-200 dark:bg-slate-800 rounded w-5/6" />
+                                            <div className="h-3 bg-slate-200 dark:bg-slate-800 rounded w-2/3" />
+                                          </div>
+                                        ) : (
+                                          <MarkdownRenderer
+                                            content={entry?.text || ''}
+                                            sources={[]}
+                                            onCiteClick={() => {}}
+                                            onOpenLink={(url, title) => {
+                                              if (isGoogleUrl(url)) {
+                                                executeSearch(
+                                                  title || question,
+                                                  'all'
+                                                );
+                                                return;
+                                              }
+                                              setActiveLinkPreview({
+                                                url,
+                                                title,
+                                              });
+                                            }}
+                                          />
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            executeSearch(question, 'all')
+                                          }
+                                          className="mt-2.5 inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                        >
+                                          <span>Search full results in VoloX</span>
+                                          <ArrowRight className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </section>
+                        )}
                     </article>
                   );
                 })}
@@ -1378,6 +2010,13 @@ export default function App() {
                           key={src.uri}
                           source={src}
                           highlighted={highlightedSource === src.index}
+                          onOpenLink={(url, title) => {
+                            if (isGoogleUrl(url)) {
+                              executeSearch(title || activeTurn.query, 'all');
+                              return;
+                            }
+                            setActiveLinkPreview({ url, title });
+                          }}
                         />
                       ))}
                     </div>
@@ -1628,6 +2267,19 @@ export default function App() {
                   <Search className="w-4 h-4" />
                   <span>Ask &ldquo;Who are you?&rdquo;</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    forceWelcomeAfterSplashRef.current = true;
+                    setShowSplash(true);
+                  }}
+                  className="w-full px-3 py-2.5 rounded-lg text-left text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer flex items-center gap-3"
+                >
+                  <RefreshCw className="w-4 h-4 text-slate-500" />
+                  <span>Loading &amp; Welcome Page</span>
+                </button>
               </div>
             </div>
 
@@ -1684,6 +2336,8 @@ export default function App() {
                 )}
               </div>
 
+              <PWAInstallButton variant="menu" />
+
               <button
                 type="button"
                 onClick={() =>
@@ -1722,9 +2376,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <span className="w-10 h-10 shrink-0 rounded-full bg-gradient-to-tr from-[#4285F4] via-[#3B82F6] to-[#34A853] text-white font-display font-semibold flex items-center justify-center">
-                {getAvatarInitial(session)}
-              </span>
+              <UserAvatar session={session} sizeClass="w-10 h-10 text-base" />
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                   {session?.mode === 'user' ? session.displayName : 'Guest Session'}
@@ -1850,6 +2502,12 @@ export default function App() {
         authToken={authToken}
         onClose={() => setAuthModalOpen(false)}
         onAuthSuccess={(data) => applySession(data, false)}
+      />
+
+      <LinkReaderModal
+        link={activeLinkPreview}
+        onClose={() => setActiveLinkPreview(null)}
+        onAskVoloX={(q, m) => executeSearch(q, m)}
       />
     </div>
   );

@@ -7,6 +7,7 @@ interface FeedStoriesProps {
   error?: string | null;
   onRetry: () => void;
   onRunQuery: (query: string, mode: SearchMode) => void;
+  onOpenLink?: (url: string, title?: string) => void;
 }
 
 const TOPIC_STYLES: Record<string, { bg: string; label: string }> = {
@@ -79,6 +80,7 @@ export function FeedStories({
   error,
   onRetry,
   onRunQuery,
+  onOpenLink,
 }: FeedStoriesProps) {
   if (isLoading && stories.length === 0) {
     return (
@@ -143,15 +145,14 @@ export function FeedStories({
           >
             Summarize with VoloX
           </button>
-          <a
-            href={lead.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+          <button
+            type="button"
+            onClick={() => onOpenLink?.(lead.url, lead.title)}
+            className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
           >
             <span>Read at {lead.source}</span>
             <ArrowUpRight className="w-3.5 h-3.5" />
-          </a>
+          </button>
         </div>
       </div>
 
@@ -187,15 +188,14 @@ export function FeedStories({
               >
                 Ask VoloX
               </button>
-              <a
-                href={story.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+              <button
+                type="button"
+                onClick={() => onOpenLink?.(story.url, story.title)}
+                className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
               >
                 <span>Source</span>
                 <ArrowUpRight className="w-3.5 h-3.5" />
-              </a>
+              </button>
             </div>
           </div>
         ))}

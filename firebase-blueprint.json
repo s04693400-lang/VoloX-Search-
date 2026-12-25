@@ -1,0 +1,105 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile record for an authenticated VoloX member.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the VoloX profile header.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server timestamp when the user profile was created."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server timestamp when the user profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "SearchRecord": {
+      "title": "SearchRecord",
+      "description": "A saved search query history entry belonging to a VoloX member.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique search record identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who executed this search.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "query": {
+          "type": "string",
+          "description": "The search query string.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["all", "web", "images", "videos", "news", "deep"],
+          "description": "Vertical search mode used."
+        },
+        "sourceCount": {
+          "type": "number",
+          "description": "Number of grounded web sources returned."
+        },
+        "preview": {
+          "type": "string",
+          "description": "Short plain-text preview snippet of the answer.",
+          "maxLength": 300
+        },
+        "timestamp": {
+          "type": "number",
+          "description": "Unix epoch millisecond timestamp for ordering."
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server timestamp when the record was created."
+        }
+      },
+      "required": ["id", "ownerId", "query", "mode", "sourceCount", "preview", "timestamp", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile document isolated to the owning user."
+    },
+    "/users/{userId}/searches/{searchId}": {
+      "schema": { "$ref": "#/entities/SearchRecord" },
+      "description": "Subcollection of saved search history records owned by the user."
+    }
+  }
+}

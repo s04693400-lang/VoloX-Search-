@@ -7,6 +7,7 @@ interface NotificationsViewProps {
   isLoading: boolean;
   onRefresh: () => void;
   onRunQuery: (query: string, mode: SearchMode) => void;
+  onOpenLink?: (url: string, title?: string) => void;
 }
 
 export function NotificationsView({
@@ -15,6 +16,7 @@ export function NotificationsView({
   isLoading,
   onRefresh,
   onRunQuery,
+  onOpenLink,
 }: NotificationsViewProps) {
   return (
     <section className="max-w-[780px] mx-auto px-4 sm:px-6 py-8 pb-24">
@@ -106,15 +108,14 @@ export function NotificationsView({
                 )}
               </button>
 
-              <a
-                href={story.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`Read original article at ${story.source}`}
-                className="p-2 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+              <button
+                type="button"
+                onClick={() => onOpenLink?.(story.url, story.title)}
+                aria-label={`Read article from ${story.source} in VoloX`}
+                className="p-2 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
               >
                 <ArrowUpRight className="w-4 h-4" />
-              </a>
+              </button>
             </div>
           ))}
         </div>
