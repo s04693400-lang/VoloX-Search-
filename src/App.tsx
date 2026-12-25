@@ -287,7 +287,9 @@ export default function App() {
 
   const [session, setSession] = useState<UserSession | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(
+    () => !hasCompletedOnboarding()
+  );
   const [showWelcomeLogin, setShowWelcomeLogin] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register'>('login');
@@ -354,6 +356,10 @@ export default function App() {
     setSession(nextSession);
     if (nextSession?.mode === 'user') {
       markOnboardingDone();
+      if (!forceWelcomeAfterSplashRef.current) {
+        setShowSplash(false);
+        setShowWelcomeLogin(false);
+      }
     }
     if (nextData.token) {
       setAuthToken(nextData.token);

@@ -212,6 +212,12 @@ async function startServer() {
     res.json({ ok: true, name: 'VoloX' });
   });
 
+  app.get('/googlea388a56fdc5a328a.html', (_req, res) => {
+    res
+      .type('html')
+      .send('google-site-verification: googlea388a56fdc5a328a.html');
+  });
+
   app.get('/api/feed', async (_req, res) => {
     try {
       const feed = await fetchLiveFeed();
